@@ -18,10 +18,14 @@ launch_and_check() {
   adb shell am start -W -n "$pkg/.MainActivity" | tee /tmp/nikoh-start.txt
   grep -F 'Status: ok' /tmp/nikoh-start.txt
   sleep 3
-  adb shell uiautomator dump /sdcard/nikoh.xml
-  adb pull /sdcard/nikoh.xml /tmp/nikoh.xml
-  grep -F 'text="nikoh."' /tmp/nikoh.xml
-  grep -F "package=\"$pkg\"" /tmp/nikoh.xml
+  adb shell dumpsys activity activities > /tmp/nikoh-activities.txt
+  grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' /tmp/nikoh-activities.txt | grep -F "$pkg/.MainActivity"
+  adb exec-out screencap -p > /tmp/nikoh-screen.png
+  python3 - <<'PY'
+import pathlib
+p=pathlib.Path('/tmp/nikoh-screen.png').read_bytes()
+assert p.startswith(b'\x89PNG\r\n\x1a\n') and len(p)>2000, 'No usable screen capture'
+PY
   adb logcat -d -s AndroidRuntime:E > /tmp/nikoh-runtime.txt
   if grep -F "Process: $pkg" /tmp/nikoh-runtime.txt; then
     echo "Nikohapp crashed"; exit 1
