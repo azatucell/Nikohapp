@@ -1,0 +1,12 @@
+create table public.nikoh_admins (user_id uuid primary key references auth.users(id) on delete cascade, created_at timestamptz not null default now());
+alter table public.nikoh_admins enable row level security;
+revoke all on public.nikoh_admins from anon, authenticated;
+grant select (user_id) on public.nikoh_admins to authenticated;
+create policy admin_membership_self on public.nikoh_admins for select to authenticated using (user_id=(select auth.uid()));
+alter table public.reports add column status text not null default 'pending' check(status in ('pending','resolved','dismissed'));
+revoke insert on public.reports from authenticated;
+grant insert(reporter,reported,reason) on public.reports to authenticated;
+grant select on public.reports to authenticated;
+grant update(status) on public.reports to authenticated;
+create policy report_admin_read on public.reports for select to authenticated using (exists(select 1 from public.nikoh_admins a where a.user_id=(select auth.uid())));
+create policy report_admin_update on public.reports for update to authenticated using (exists(select 1 from public.nikoh_admins a where a.user_id=(select auth.uid()))) with check (exists(select 1 from public.nikoh_admins a where a.user_id=(select auth.uid())));

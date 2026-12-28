@@ -44,6 +44,9 @@ class MainActivity : Activity() {
     private var resetSession:JSONObject?=null
     private var screen="home"
     private var me:JSONObject?=null
+    private var isAdmin=false
+    private var adminProfiles=listOf<JSONObject>()
+    private var adminReports=listOf<JSONObject>()
     private var people=mutableListOf<JSONObject>()
     private var likes=mutableListOf<JSONObject>()
     private var blocks=mutableSetOf<String>()
@@ -188,7 +191,7 @@ class MainActivity : Activity() {
                 if(recovery.isNotBlank()){
                     pref.edit().putString("last_login",e).apply()
                     showRecoveryCode(recovery){showAuth(false)}
-                }else if(me==null)showEdit() else showDiscover()
+                }else if(isAdmin)showAdmin() else if(me==null)showEdit() else showDiscover()
             },{ex->toast(authError(ex));if(api.session!=null)showHome()})
         }
         if(!signup)btn(t("forgot"),false){showRecovery()}
@@ -199,7 +202,7 @@ class MainActivity : Activity() {
     private fun saveSession(){if(remember){if(!secure.save(api.session))handler.post{toast(t("sessionError"))}}else secure.clear()}
     private fun restoreSession(){
         if(api.session==null){showAuth(false);return}
-        work({refreshData()},{if(me==null)showEdit() else showDiscover()},{ex->
+        work({refreshData()},{if(isAdmin)showAdmin() else if(me==null)showEdit() else showDiscover()},{ex->
             if(ex is ApiError&&ex.status in listOf(400,401,403)){signOutLocal();showAuth(false);toast(t("authFail"))}
             else{showHome();toast(t("offline"))}
         })
@@ -232,7 +235,7 @@ class MainActivity : Activity() {
         btn(t("signup")){
             val e=email.text.toString().trim();val p=pass.text.toString()
             if(!android.util.Patterns.EMAIL_ADDRESS.matcher(e).matches()||p.length !in 8..128||!agree.isChecked){toast(t("invalid"));return@btn}
-            work({val response=api.authenticate(e,p,true);if(response.optString("access_token").isNotBlank()){api.session=response;saveSession();refreshData()}},{pref.edit().putString("last_login",e).apply();if(api.session!=null){if(me==null)showEdit() else showDiscover()}else{toast(t("checkEmail"));showAuth(false)}},{toast(authError(it))})
+            work({val response=api.authenticate(e,p,true);if(response.optString("access_token").isNotBlank()){api.session=response;saveSession();refreshData()}},{pref.edit().putString("last_login",e).apply();if(api.session!=null){if(isAdmin)showAdmin() else if(me==null)showEdit() else showDiscover()}else{toast(t("checkEmail"));showAuth(false)}},{toast(authError(it))})
         };btn(t("back"),false){showAuth(true)}
     }
     private fun showEmailRecovery(){
@@ -266,11 +269,19 @@ class MainActivity : Activity() {
     }
     private fun openPage(name:String){
         if(api.session==null){showAuth(false);return}
-        work({refreshData()},{if(me==null)showEdit() else when(name){"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"notifications"->showNotifications();else->showProfile()}},{toast(authError(it))})
+        work({refreshData()},{if(isAdmin)showAdmin() else if(me==null)showEdit() else when(name){"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"notifications"->showNotifications();else->showProfile()}},{toast(authError(it))})
     }
     private fun refreshData(){
         if(api.refreshIfNeeded())saveSession()
         val id=api.session?.optJSONObject("user")?.optString("id") ?: throw IllegalStateException(t("authFail"))
+        isAdmin=api.rows("nikoh_admins?select=user_id&limit=1").isNotEmpty()
+        if(isAdmin){
+            me=null;people.clear();likes.clear();blocks.clear();messages.clear()
+            adminProfiles=api.rows("profiles?select=id,name,age,city&order=created_at.desc&limit=200")
+            adminReports=api.rows("reports?select=id,reporter,reported,reason,status,created_at&order=created_at.desc&limit=200")
+            return
+        }
+        adminProfiles=emptyList();adminReports=emptyList()
         val current=api.rows("profiles?id=eq.$id&select=*").firstOrNull()
         if(current==null){me=null;people.clear();likes.clear();blocks.clear();messages.clear();return}
         val nextPeople=api.rows("profiles?select=*&id=neq.$id&limit=200").toMutableList()
@@ -278,6 +289,64 @@ class MainActivity : Activity() {
         val nextBlocks=api.rows("blocks?select=*&blocker=eq.$id&limit=5000").map{it.getString("blocked")}.toMutableSet()
         val nextMessages=api.rows("messages?select=*&order=created_at.desc&limit=250").reversed().toMutableList()
         me=current;people=nextPeople;likes=nextLikes;blocks=nextBlocks;messages=nextMessages
+    }
+    private fun openAdminPage(name:String){
+        if(api.session==null){showAuth(false);return}
+        work({refreshData()},{
+            if(!isAdmin){toast(t("authFail"));if(me==null)showEdit() else showDiscover()}
+            else when(name){"adminUsers"->showAdminUsers();"adminReports"->showAdminReports();else->showAdmin()}
+        },{toast(authError(it))})
+    }
+    private fun showAdmin(){
+        if(!isAdmin){showHome();return}
+        page("admin",false);add(body,title(t("adminTitle")));info(t("adminScope"))
+        val pending=adminReports.count{it.optString("status")=="pending"}
+        btn(t("adminProfiles")+" · "+adminProfiles.size){openAdminPage("adminUsers")}
+        btn(t("adminReports")+" · "+pending,false){openAdminPage("adminReports")}
+        info(t("adminLimit"))
+        btn(t("refresh"),false){openAdminPage("admin")}
+        btn(t("language"),false){chooseLanguage()}
+        btn(t("logout"),false){signOutLocal();showHome()}
+    }
+    private fun showAdminUsers(){
+        if(!isAdmin){showHome();return}
+        page("adminUsers",false);add(body,title(t("adminProfiles")));info(t("adminLimit"))
+        btn(t("back"),false){showAdmin()}
+        if(adminProfiles.isEmpty())info(t("adminEmpty"))
+        for(p in adminProfiles){
+            val panel=col().apply{background=shape(Color.WHITE,14);setPadding(dp(14),dp(12),dp(14),dp(12))}
+            add(panel,text(p.optString("name"),18,ink,true),0)
+            add(panel,text(p.optInt("age").toString()+" · "+p.optString("city"),14,muted))
+            add(body,panel,10)
+        }
+    }
+    private fun showAdminReports(){
+        if(!isAdmin){showHome();return}
+        page("adminReports",false);add(body,title(t("adminReports")));info(t("adminLimit"))
+        btn(t("back"),false){showAdmin()}
+        if(adminReports.isEmpty())info(t("adminEmpty"))
+        fun personLabel(id:String)=adminProfiles.firstOrNull{it.optString("id")==id}?.optString("name")?:id
+        for(r in adminReports){
+            val panel=col().apply{background=shape(Color.WHITE,14);setPadding(dp(14),dp(12),dp(14),dp(12))}
+            add(panel,text("#"+r.optLong("id")+" · "+t("admin_"+r.optString("status")),17,ink,true),0)
+            add(panel,text(t("adminReporter")+": "+personLabel(r.optString("reporter")),13,muted))
+            add(panel,text(t("adminReported")+": "+personLabel(r.optString("reported")),13,muted))
+            add(panel,text(r.optString("reason")))
+            if(r.optString("status")=="pending"){
+                add(panel,button(t("adminResolve")){reviewReport(r.optLong("id"),"resolved")})
+                add(panel,button(t("adminDismiss"),false){reviewReport(r.optLong("id"),"dismissed")})
+            }
+            add(body,panel,12)
+        }
+    }
+    private fun reviewReport(id:Long,status:String){
+        if(!isAdmin||id<=0)return
+        work({
+            if(api.refreshIfNeeded())saveSession()
+            val changed=org.json.JSONArray(api.request("/rest/v1/reports?id=eq.$id&status=eq.pending","PATCH",obj("status" to status),prefer="return=representation"))
+            require(changed.length()==1){t("adminReviewFailed")}
+            refreshData()
+        },{toast(t("saved"));showAdminReports()},{toast(authError(it))})
     }
     private fun id()=me?.optString("id") ?: ""
     private fun matchedIds():Set<String> = likes.filter{it.optString("sender")==id()}.map{it.optString("recipient")}.filter{p->p !in blocks&&likes.any{it.optString("sender")==p&&it.optString("recipient")==id()}}.toSet()
@@ -393,7 +462,7 @@ class MainActivity : Activity() {
             work({api.mutate("profiles","POST",data,"resolution=merge-duplicates");refreshData()},{pendingPhoto="";toast(t("saved"));showDiscover()})
         };if(me==null)btn(t("logout"),false){signOutLocal();showHome()}
     }
-    private fun signOutLocal(){me=null;api.session=null;secure.clear();pendingPhoto="";currentChat="";people.clear();likes.clear();blocks.clear();messages.clear();skipped.clear()}
+    private fun signOutLocal(){isAdmin=false;adminProfiles=emptyList();adminReports=emptyList();me=null;api.session=null;secure.clear();pendingPhoto="";currentChat="";people.clear();likes.clear();blocks.clear();messages.clear();skipped.clear()}
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data);if(requestCode==101&&resultCode==RESULT_OK){
             val uri=data?.data?:return
@@ -408,13 +477,13 @@ class MainActivity : Activity() {
         }else if(requestCode==AppUpdater.PERMISSION_REQUEST)updater.resumeInstall()
         else if(requestCode==AppUpdater.INSTALL_REQUEST)updater.installResult(resultCode)
     }
-    private fun render(){when(screen){"home"->showHome();"login"->showAuth(false);"signup"->showAuth(true);"recovery"->showRecovery();"emailRecovery"->showEmailRecovery();"emailSignup"->showEmailSignup();"emailNewPassword"->showEmailNewPassword();"recoveryCode"->{};"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"conversation"->showConversation();"profile"->showProfile();"edit"->showEdit();"filter"->showFilter();"blocked"->showBlocked();"notifications"->showNotifications();else->showHome()}}
+    private fun render(){when(screen){"admin"->showAdmin();"adminUsers"->showAdminUsers();"adminReports"->showAdminReports();"home"->showHome();"login"->showAuth(false);"signup"->showAuth(true);"recovery"->showRecovery();"emailRecovery"->showEmailRecovery();"emailSignup"->showEmailSignup();"emailNewPassword"->showEmailNewPassword();"recoveryCode"->{};"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"conversation"->showConversation();"profile"->showProfile();"edit"->showEdit();"filter"->showFilter();"blocked"->showBlocked();"notifications"->showNotifications();else->showHome()}}
     private fun work(task:()->Unit,success:()->Unit,error:((Throwable)->Unit)?=null,showProgress:Boolean=true){
         if(busy||destroyed)return;busy=true
         val progress=if(showProgress)ProgressDialog.show(this,null,"Yuklanmoqda…",true,false) else null
         exec.execute{val result=runCatching{task()};runOnUiThread{busy=false;runCatching{progress?.dismiss()};if(!destroyed){result.fold({success()},{ex->if(error!=null)error(ex) else toast(ex.message?:t("offline"))})}}}
     }
-    override fun onBackPressed(){when(screen){"home"->super.onBackPressed();"login","signup","recovery","emailSignup","emailRecovery","emailNewPassword"->showHome();"recoveryCode"->toast(t("codeWarning"));"conversation"->showMatches(true);"edit","blocked","notifications"->if(me!=null)showProfile() else showHome();else->if(me!=null)showDiscover() else showHome()}}
+    override fun onBackPressed(){when(screen){"adminUsers","adminReports"->showAdmin();"admin"->super.onBackPressed();"home"->super.onBackPressed();"login","signup","recovery","emailSignup","emailRecovery","emailNewPassword"->showHome();"recoveryCode"->toast(t("codeWarning"));"conversation"->showMatches(true);"edit","blocked","notifications"->if(me!=null)showProfile() else showHome();else->if(me!=null)showDiscover() else showHome()}}
     override fun onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);exec.shutdownNow();if(::updater.isInitialized)updater.close();super.onDestroy()}
 }
 
