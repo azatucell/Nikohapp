@@ -9,12 +9,13 @@ on:
       - '.github/workflows/android.yml'
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: nikoh-release
   cancel-in-progress: true
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,73 +30,86 @@ jobs:
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0"
           log-accepted-android-sdk-licenses: "false"
-      - name: Prepare permanent signing and version
+      - name: Build unsigned release
+        run: |
+          export NIKOH_VERSION_CODE=$((1000+GITHUB_RUN_NUMBER))
+          export NIKOH_VERSION_NAME="1.1.$GITHUB_RUN_NUMBER"
+          node --test tests/*.test.js
+          gradle --no-daemon :app:assembleRelease
+          mkdir -p signing-input
+          cp app/build/outputs/apk/release/app-release-unsigned.apk signing-input/Nikohapp_unsigned.apk
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" signing-input/apksigner.jar
+          printf '%s\n%s\n' "$NIKOH_VERSION_CODE" "$NIKOH_VERSION_NAME" > signing-input/version.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-signing-inputs
+          path: signing-input/*
+          retention-days: 1
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download tested unsigned APK
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GH_REPO" --name unsigned-signing-inputs --dir signing-input
+      - name: Securely retrieve signing key, sign and verify APK
         env:
           NIKOH_SIGNING_BUNDLE: ${{ secrets.NIKOH_SIGNING_BUNDLE }}
         run: |
           python3 - <<'PY'
-          import os,json,base64,pathlib
-          env=pathlib.Path(os.environ['GITHUB_ENV'])
-          run=int(os.environ['GITHUB_RUN_NUMBER'])
-          with env.open('a') as f:
-              f.write(f'NIKOH_VERSION_CODE={1000+run}\nNIKOH_VERSION_NAME=1.1.{run}\n')
+          import os,json,base64,pathlib,urllib.request,urllib.parse,urllib.error,subprocess,hashlib
+          endpoint='https://xkrfjssojryjtudiktdv.supabase.co/functions/v1/nikoh-release-signing'
+          def request(url,method='GET',headers=None,data=None):
+              req=urllib.request.Request(url,method=method,headers=headers or {},data=data)
+              with urllib.request.urlopen(req,timeout=25) as response:
+                  return response.read(100000)
+          # Reject a request without a valid caller token before proceeding.
+          try:
+              request(endpoint,'POST',{'Content-Type':'application/json'},b'{}')
+              raise RuntimeError('Unauthenticated signing request unexpectedly accepted')
+          except urllib.error.HTTPError as err:
+              if err.code!=401: raise RuntimeError(f'Authorization probe failed (HTTP {err.code})')
           raw=os.environ.get('NIKOH_SIGNING_BUNDLE','')
           if not raw:
-              with env.open('a') as f:f.write('NIKOH_SIGNED=false\n')
-              print('::warning::Signing secret missing; compilation test only, no release will be published.')
-          else:
-              s=json.loads(raw)
-              path=pathlib.Path(os.environ['RUNNER_TEMP'])/'nikohapp.p12'
-              path.write_bytes(base64.b64decode(s['keystore'],validate=True));path.chmod(0o600)
-              password=s['password']
-              print('::add-mask::'+password)
-              with env.open('a') as f:f.write(f'NIKOH_SIGNED=true\nNIKOH_KEYSTORE_PATH={path}\nNIKOH_KEYSTORE_PASSWORD={password}\n')
+              url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote('nikohapp-release-signing',safe='')
+              token=json.loads(request(url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}))['value']
+              print('::add-mask::'+token)
+              raw=request(endpoint,'POST',{'Authorization':'Bearer '+token,'Content-Type':'application/json'},b'{}').decode()
+          s=json.loads(raw)
+          print('::add-mask::'+s['password'])
+          print('::add-mask::'+s['keystore'])
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'nikohapp.p12'
+          source=pathlib.Path('signing-input')
+          if hashlib.sha256((source/'apksigner.jar').read_bytes()).hexdigest()!='00ef9948f843fe395d2440ae3ef41405b8040a6d5d46493bd1902ac0ee6deae7':raise RuntimeError('SDK signer checksum mismatch')
+          lines=(source/'version.txt').read_text().splitlines()
+          code=1000+int(os.environ['GITHUB_RUN_NUMBER']);name='1.1.'+os.environ['GITHUB_RUN_NUMBER']
+          if lines!=[str(code),name]:raise RuntimeError('Build version mismatch')
+          out=pathlib.Path('distribution');out.mkdir()
+          apk=out/f'Nikohapp_{name}.apk'
+          try:
+              p.write_bytes(base64.b64decode(s['keystore'],validate=True));p.chmod(0o600)
+              child=os.environ.copy();child['NIKOH_KEYPASS']=s['password']
+              # Do not pass credentials for GitHub or OIDC to the APK signer.
+              for k in ('GH_TOKEN','ACTIONS_ID_TOKEN_REQUEST_TOKEN','ACTIONS_ID_TOKEN_REQUEST_URL','NIKOH_SIGNING_BUNDLE'):
+                  child.pop(k,None)
+              cmd=['java','-jar',str(source/'apksigner.jar')]
+              subprocess.run(cmd+['sign','--ks',str(p),'--ks-type','PKCS12','--ks-key-alias','nikohapp','--ks-pass','env:NIKOH_KEYPASS','--key-pass','env:NIKOH_KEYPASS','--min-sdk-version','23','--out',str(apk),str(source/'Nikohapp_unsigned.apk')],env=child,check=True)
+              result=subprocess.run(cmd+['verify','--verbose','--print-certs',str(apk)],capture_output=True,text=True,check=True)
+              print(result.stdout)
+              if 'Signer #1 certificate SHA-256 digest: 95016c917058006e87415025f28d53602d2bd3b0a221831efc3d301cbf68663f' not in result.stdout:raise RuntimeError('Permanent signing certificate mismatch')
+              (out/'update.json').write_text(json.dumps({'packageName':'uz.nikohapp','versionCode':code,'versionName':name,'file':apk.name,'sha256':hashlib.sha256(apk.read_bytes()).hexdigest()}))
+              with open(os.environ['GITHUB_ENV'],'a') as f:f.write('NIKOH_VERSION_NAME='+name+'\n')
+              print('Signing verified; APK and update manifest ready.')
+          finally:
+              p.unlink(missing_ok=True)
           PY
-      - run: node --test tests/*.test.js
-      - name: Compile native Android app
+      - name: Publish verified update
         run: |
-          if [ "$NIKOH_SIGNED" = true ]; then
-            gradle --no-daemon :app:assembleRelease
-          else
-            gradle --no-daemon :app:assembleRelease
-          fi
-      - name: Verify permanent signature and create update manifest
-        if: env.NIKOH_SIGNED == 'true'
-        run: |
-          mkdir -p distribution
-          cp app/build/outputs/apk/release/app-release.apk "distribution/Nikohapp_$NIKOH_VERSION_NAME.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "distribution/Nikohapp_$NIKOH_VERSION_NAME.apk" | tee "$RUNNER_TEMP/signature.txt"
-          grep -F "Signer #1 certificate SHA-256 digest: 95016c917058006e87415025f28d53602d2bd3b0a221831efc3d301cbf68663f" "$RUNNER_TEMP/signature.txt"
-          python3 - <<'PY'
-          import json,hashlib,os,pathlib
-          n=os.environ['NIKOH_VERSION_NAME'];p=pathlib.Path('distribution')/f'Nikohapp_{n}.apk'
-          m={'packageName':'uz.nikohapp','versionCode':int(os.environ['NIKOH_VERSION_CODE']),'versionName':n,'file':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
-          (p.parent/'update.json').write_text(json.dumps(m))
-          PY
-      - uses: actions/upload-artifact@v4
-        if: env.NIKOH_SIGNED == 'true'
-        with:
-          name: Nikohapp-signed
-          path: distribution/*
-      - name: Publish signed update
-        if: env.NIKOH_SIGNED == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="v$NIKOH_VERSION_NAME"
-          gh release create "$tag" distribution/* --target "$GITHUB_SHA" --latest --title "Nikohapp $NIKOH_VERSION_NAME" --notes "Native Android UI, verified permanent signature, in-app updates."
-      - name: Prepare unsigned local-signing inputs
-        if: env.NIKOH_SIGNED != 'true'
-        run: |
-          mkdir -p local-sign-input
-          cp app/build/outputs/apk/release/app-release-unsigned.apk local-sign-input/Nikohapp_unsigned.apk
-          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" local-sign-input/apksigner.jar
-          printf '%s\n%s\n' "$NIKOH_VERSION_CODE" "$NIKOH_VERSION_NAME" > local-sign-input/version.txt
-      - uses: actions/upload-artifact@v4
-        if: env.NIKOH_SIGNED != 'true'
-        with:
-          name: unsigned-local-signing-inputs
-          path: local-sign-input/*
-      - name: Remove signing file
-        if: always()
-        run: rm -f "$RUNNER_TEMP/nikohapp.p12"
+          gh release create "v$NIKOH_VERSION_NAME" distribution/* --repo "$GH_REPO" --target "$GITHUB_SHA" --latest --title "Nikohapp $NIKOH_VERSION_NAME" --notes "Verified permanent Android signature; secure automated in-app update."
