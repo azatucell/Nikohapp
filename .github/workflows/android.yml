@@ -57,7 +57,7 @@ jobs:
           if [ "$NIKOH_SIGNED" = true ]; then
             gradle --no-daemon :app:assembleRelease
           else
-            gradle --no-daemon :app:assembleDebug
+            gradle --no-daemon :app:assembleRelease
           fi
       - name: Verify permanent signature and create update manifest
         if: env.NIKOH_SIGNED == 'true'
@@ -84,11 +84,18 @@ jobs:
         run: |
           tag="v$NIKOH_VERSION_NAME"
           gh release create "$tag" distribution/* --target "$GITHUB_SHA" --latest --title "Nikohapp $NIKOH_VERSION_NAME" --notes "Native Android UI, verified permanent signature, in-app updates."
+      - name: Prepare unsigned local-signing inputs
+        if: env.NIKOH_SIGNED != 'true'
+        run: |
+          mkdir -p local-sign-input
+          cp app/build/outputs/apk/release/app-release-unsigned.apk local-sign-input/Nikohapp_unsigned.apk
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" local-sign-input/apksigner.jar
+          printf '%s\n%s\n' "$NIKOH_VERSION_CODE" "$NIKOH_VERSION_NAME" > local-sign-input/version.txt
       - uses: actions/upload-artifact@v4
         if: env.NIKOH_SIGNED != 'true'
         with:
-          name: native-compilation-test-not-for-updates
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: unsigned-local-signing-inputs
+          path: local-sign-input/*
       - name: Remove signing file
         if: always()
         run: rm -f "$RUNNER_TEMP/nikohapp.p12"
