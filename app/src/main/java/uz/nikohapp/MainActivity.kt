@@ -39,7 +39,9 @@ class MainActivity : Activity() {
     private lateinit var body: LinearLayout
     private lateinit var updater: AppUpdater
     private var lang="uz"
-    private var mode=""
+    private lateinit var secure:SecureSession
+    private var remember=true
+    private var resetSession:JSONObject?=null
     private var screen="home"
     private var me:JSONObject?=null
     private var people=mutableListOf<JSONObject>()
@@ -63,21 +65,24 @@ class MainActivity : Activity() {
         lang=pref.getString("lang","uz") ?: "uz"
         words=runCatching { JSONObject(assets.open("strings.json").bufferedReader().use { it.readText() }) }.getOrDefault(JSONObject())
         val conf=JSONObject(assets.open("backend.json").bufferedReader().use { it.readText() })
-        api=Backend(conf.getString("url"),conf.getString("key"))
-        api.session=runCatching { JSONObject(pref.getString("session","") ?: "") }.getOrNull()
-        updater=AppUpdater(this)
-        val storedMode=pref.getString("mode","") ?: ""
-        showHome()
-        if(storedMode=="demo") enterDemo()
-        else if(storedMode=="real" && api.session!=null) {
-            mode="real"
-            work({ refreshData() }, { if(me==null) showEdit() else showDiscover() }, { signOutLocal(); showHome(); toast(t("offline")) })
+        api=Backend(conf.getString("url"),conf.getString("key"),conf.getString("anon_jwt"))
+        secure=SecureSession(this)
+        remember=pref.getBoolean("remember",true)
+        api.session=secure.load()
+        if(api.session==null&&pref.getString("mode","")=="real"&&remember){
+            api.session=runCatching{JSONObject(pref.getString("session","")?:"")}.getOrNull()
+            if(api.session!=null)secure.save(api.session)
         }
+        pref.edit().remove("session").remove("mode").remove("demo").remove("reports").apply()
+        updater=AppUpdater(this)
+        showHome()
+        if(intent?.data?.scheme=="nikohapp")handleRecovery(intent)
+        else if(api.session!=null)restoreSession()
         handler.postDelayed({ if(!destroyed) updater.check(false) },1800)
         handler.postDelayed(poll,15000)
     }
     private val poll=object:Runnable { override fun run() {
-        if(!destroyed && mode=="real" && me!=null && !busy && hasWindowFocus() && (screen=="chat"||screen=="matches"||screen=="notifications")) {
+        if(!destroyed && api.session!=null && me!=null && !busy && hasWindowFocus() && (screen=="chat"||screen=="matches"||screen=="notifications")) {
             work({refreshData()}, { render() }, {}, false)
         }
         if(!destroyed)handler.postDelayed(this,15000)
@@ -113,7 +118,9 @@ class MainActivity : Activity() {
         ViewCompat.requestApplyInsets(root)
         val header=row().apply {setPadding(dp(20),dp(12),dp(20),dp(4))}
         header.addView(title("nikoh.",29),LinearLayout.LayoutParams(0,-2,1f))
-        if(mode.isNotEmpty())header.addView(button(if(mode=="demo")"DEMO" else "♢",false){if(mode=="demo")showProfile() else showNotifications()},LinearLayout.LayoutParams(-2,-2))
+        if(me!=null)header.addView(button(t("notifications"),false){openPage("notifications")}.apply{
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_bell,0,0,0);textSize=11f
+        },LinearLayout.LayoutParams(-2,-2))
         root.addView(header)
         val scroll=ScrollView(this).apply{isFillViewport=true;clipToPadding=false}
         body=col().apply{setPadding(dp(20),dp(12),dp(20),dp(20))}
@@ -122,8 +129,12 @@ class MainActivity : Activity() {
         if(nav&&me!=null){
             val n=row().apply{setPadding(dp(5),dp(5),dp(5),dp(5));setBackgroundColor(Color.WHITE)}
             listOf("discover","matches","chat","profile").forEach { p ->
-                val b=button(t(p),p==name){when(p){"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);else->showProfile()}}
-                b.textSize=12f;n.addView(b,LinearLayout.LayoutParams(0,dp(48),1f).apply{marginStart=dp(2);marginEnd=dp(2)})
+                val b=button(t(p),p==name){openPage(p)}
+                val icon=when(p){"discover"->R.drawable.ic_search;"matches"->R.drawable.ic_heart;"chat"->R.drawable.ic_chat;else->R.drawable.ic_person}
+                val drawable=getDrawable(icon)?.mutate()
+                drawable?.setTint(if(p==name)Color.WHITE else green)
+                b.setCompoundDrawablesWithIntrinsicBounds(null,drawable,null,null);b.compoundDrawablePadding=dp(2)
+                b.textSize=12f;n.addView(b,LinearLayout.LayoutParams(0,dp(62),1f).apply{marginStart=dp(2);marginEnd=dp(2)})
             }
             root.addView(n)
         }
@@ -139,7 +150,9 @@ class MainActivity : Activity() {
         add(hero,text("♡",78,Color.rgb(238,211,160),true).apply{gravity=Gravity.CENTER},0)
         add(hero,text("nikoh.",25,Color.WHITE,true).apply{gravity=Gravity.CENTER},0)
         add(body,hero,4,-1,dp(180));add(body,title(t("welcome")),22);info(t("intro"));gap(12)
-        btn(t("login")){showAuth(false)};btn(t("signup"),false){showAuth(true)};btn(t("demo"),false){enterDemo()}
+        if(api.session!=null)btn(t("continueSession")){restoreSession()}
+        btn(t("login")){showAuth(false)};btn(t("signup"),false){showAuth(true)}
+        btn(t("forgot"),false){showRecovery()}
         btn(t("language"),false){chooseLanguage()};info(t("adult"))
         btn("Yangilanishni tekshirish",false){updater.check(true)}
     }
@@ -149,54 +162,127 @@ class MainActivity : Activity() {
     }
     private fun showAuth(signup:Boolean){
         page(if(signup)"signup" else "login",false);add(body,title(t(if(signup)"signup" else "login")))
-        val email=input(t("email"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        if(signup)info(t("usernameHint"))
+        val login=input(t(if(signup)"username" else "loginId"),if(signup)"" else pref.getString("last_login","").orEmpty(),InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
         val pass=input(t("password"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        if(android.os.Build.VERSION.SDK_INT>=26){login.setAutofillHints(View.AUTOFILL_HINT_USERNAME);pass.setAutofillHints(View.AUTOFILL_HINT_PASSWORD)}
+        val show=CheckBox(this).apply{text=t("showPassword");setTextColor(ink);setOnCheckedChangeListener{_,on->pass.transformationMethod=if(on)null else android.text.method.PasswordTransformationMethod.getInstance();pass.setSelection(pass.length())}}
+        add(body,show,5)
+        val keep=CheckBox(this).apply{text=t("remember");isChecked=remember;setTextColor(ink)};add(body,keep,5)
         val agree=CheckBox(this).apply{text=t("confirmAdult");setTextColor(ink)}
         if(signup)add(body,agree,10)
         btn(t(if(signup)"signup" else "login")){
-            val e=email.text.toString().trim();val p=pass.text.toString()
-            if(e.isBlank()||p.length<8||(signup&&!agree.isChecked)){toast(t("invalid"));return@btn}
+            val e=login.text.toString().trim();val pw=pass.text.toString()
+            if(e.isBlank()||pw.length !in 8..128||(signup&&(!agree.isChecked||!e.matches(Regex("[A-Za-z0-9_.]{3,32}"))))){toast(t("invalid"));return@btn}
+            var recovery=""
+            remember=keep.isChecked;pref.edit().putBoolean("remember",remember).apply()
             work({
-                val s=api.authenticate(e,p,signup)
-                if(s.optString("access_token").isNotBlank()){api.session=s;saveSession();mode="real";pref.edit().putString("mode","real").apply();refreshData()}
+                if(signup)recovery=api.account("register",e,pw).getString("recovery_code")
+                if(recovery.isNotBlank())return@work
+                val session=api.authenticate(e,pw,false)
+                require(session.optString("access_token").isNotBlank()){t("authFail")}
+                me=null;people.clear();likes.clear();blocks.clear();messages.clear();skipped.clear();api.session=session
+                if(remember)pref.edit().putString("last_login",e).apply() else pref.edit().remove("last_login").apply()
+                saveSession();refreshData()
             },{
-                if(api.session==null){toast(t("checkEmail"));showAuth(false)}
-                else if(me==null)showEdit() else showDiscover()
-            })
-        };btn(t("back"),false){showHome()}
+                if(recovery.isNotBlank()){
+                    pref.edit().putString("last_login",e).apply()
+                    showRecoveryCode(recovery){showAuth(false)}
+                }else if(me==null)showEdit() else showDiscover()
+            },{ex->toast(authError(ex));if(api.session!=null)showHome()})
+        }
+        if(!signup)btn(t("forgot"),false){showRecovery()}
+        if(signup)btn(t("emailSignup"),false){showEmailSignup()}
+        btn(t("back"),false){showHome()}
     }
-    private fun saveSession(){pref.edit().putString("session",api.session?.toString()).apply()}
+    private fun authError(ex:Throwable):String=if(ex is ApiError)when(ex.status){429->t("rateLimit");400,401,403->t("authFail") + " · " + (ex.message?: "");else->t("offline")}else ex.message?:t("offline")
+    private fun saveSession(){if(remember){if(!secure.save(api.session))handler.post{toast(t("sessionError"))}}else secure.clear()}
+    private fun restoreSession(){
+        if(api.session==null){showAuth(false);return}
+        work({refreshData()},{if(me==null)showEdit() else showDiscover()},{ex->
+            if(ex is ApiError&&ex.status in listOf(400,401,403)){signOutLocal();showAuth(false);toast(t("authFail"))}
+            else{showHome();toast(t("offline"))}
+        })
+    }
+    private fun showRecoveryCode(code:String,next:()->Unit){
+        page("recoveryCode",false);add(body,title(t("recoveryCode")));info(t("codeWarning"))
+        val value=text(code.chunked(8).joinToString("-"),20,green,true).apply{setTextIsSelectable(true);setPadding(dp(12),dp(16),dp(12),dp(16));background=shape(Color.WHITE,14)}
+        add(body,value,14);val ack=CheckBox(this).apply{text=t("codeSaved");setTextColor(ink)};add(body,ack,12)
+        btn(t("continueLabel")){if(!ack.isChecked)toast(t("codeWarning")) else next()}
+    }
+    private fun showRecovery(){
+        page("recovery",false);add(body,title(t("forgot")));info(t("recoveryHint"))
+        val login=input(t("loginId"),pref.getString("last_login","").orEmpty())
+        val code=input(t("recoveryCode"))
+        val pw=input(t("newPassword"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val repeat=input(t("repeatPassword"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        btn(t("resetPassword")){
+            val e=login.text.toString().trim();val c=code.text.toString();val p=pw.text.toString()
+            if(e.isBlank()||c.replace("-","").trim().length!=48||p.length !in 8..128||p!=repeat.text.toString()){toast(t("invalid"));return@btn}
+            var next=""
+            work({next=api.account("reset",e,p,c).getString("recovery_code")},{signOutLocal();pref.edit().putString("last_login",e).apply();showRecoveryCode(next){showAuth(false)}},{toast(authError(it))})
+        }
+        btn(t("emailRecovery"),false){showEmailRecovery()};btn(t("back"),false){showAuth(false)}
+    }
+    private fun showEmailSignup(){
+        page("emailSignup",false);add(body,title(t("emailSignup")));info(t("emailLimit"))
+        val email=input(t("email"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        val pass=input(t("password"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val agree=CheckBox(this).apply{text=t("confirmAdult");setTextColor(ink)};add(body,agree,10)
+        btn(t("signup")){
+            val e=email.text.toString().trim();val p=pass.text.toString()
+            if(!android.util.Patterns.EMAIL_ADDRESS.matcher(e).matches()||p.length !in 8..128||!agree.isChecked){toast(t("invalid"));return@btn}
+            work({val response=api.authenticate(e,p,true);if(response.optString("access_token").isNotBlank()){api.session=response;saveSession();refreshData()}},{pref.edit().putString("last_login",e).apply();if(api.session!=null){if(me==null)showEdit() else showDiscover()}else{toast(t("checkEmail"));showAuth(false)}},{toast(authError(it))})
+        };btn(t("back"),false){showAuth(true)}
+    }
+    private fun showEmailRecovery(){
+        page("emailRecovery",false);add(body,title(t("emailRecovery")));info(t("emailLimit"))
+        val email=input(t("email"),pref.getString("last_login","").orEmpty().takeIf{it.contains("@")}.orEmpty())
+        btn(t("send")){
+            val e=email.text.toString().trim();if(!android.util.Patterns.EMAIL_ADDRESS.matcher(e).matches()){toast(t("invalid"));return@btn}
+            val bytes=ByteArray(32).also{java.security.SecureRandom().nextBytes(it)}
+            val verifier=Base64.encodeToString(bytes,Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            val challenge=Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()),Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            pref.edit().putString("recovery_verifier",verifier).apply()
+            work({api.recoverEmail(e,challenge)},{toast(t("emailSent"))},{toast(authError(it))})
+        };btn(t("back"),false){showRecovery()}
+    }
+    override fun onNewIntent(intent:Intent){super.onNewIntent(intent);setIntent(intent);handleRecovery(intent)}
+    private fun handleRecovery(intent:Intent?){
+        val uri=intent?.data?:return
+        if(uri.scheme!="nikohapp"||uri.host!="auth"||uri.path!="/recovery")return
+        val code=uri.getQueryParameter("code")?:return
+        val verifier=pref.getString("recovery_verifier",null)?:return
+        work({resetSession=api.exchangeRecovery(code,verifier)},{pref.edit().remove("recovery_verifier").apply();showEmailNewPassword()},{toast(authError(it))})
+    }
+    private fun showEmailNewPassword(){
+        page("emailNewPassword",false);add(body,title(t("newPassword")))
+        val pw=input(t("newPassword"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val repeat=input(t("repeatPassword"),type=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        btn(t("resetPassword")){val p=pw.text.toString()
+            if(p.length !in 8..128||p!=repeat.text.toString()){toast(t("invalid"));return@btn}
+            work({api.session=resetSession?:throw IllegalStateException(t("authFail"));api.updatePassword(p)},{resetSession=null;signOutLocal();toast(t("saved"));showAuth(false)},{api.session=null;toast(authError(it))})
+        }
+    }
+    private fun openPage(name:String){
+        if(api.session==null){showAuth(false);return}
+        work({refreshData()},{if(me==null)showEdit() else when(name){"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"notifications"->showNotifications();else->showProfile()}},{toast(authError(it))})
+    }
     private fun refreshData(){
         if(api.refreshIfNeeded())saveSession()
         val id=api.session?.optJSONObject("user")?.optString("id") ?: throw IllegalStateException(t("authFail"))
-        me=api.rows("profiles?id=eq.$id&select=*").firstOrNull()
-        if(me==null)return
-        people=api.rows("profiles?select=*&id=neq.$id&limit=200").toMutableList()
-        likes=api.rows("likes?select=*&limit=5000").toMutableList()
-        blocks=api.rows("blocks?select=*&blocker=eq.$id&limit=5000").map{it.getString("blocked")}.toMutableSet()
-        messages=api.rows("messages?select=*&order=created_at.desc&limit=250").reversed().toMutableList()
+        val current=api.rows("profiles?id=eq.$id&select=*").firstOrNull()
+        if(current==null){me=null;people.clear();likes.clear();blocks.clear();messages.clear();return}
+        val nextPeople=api.rows("profiles?select=*&id=neq.$id&limit=200").toMutableList()
+        val nextLikes=api.rows("likes?select=*&limit=5000").toMutableList()
+        val nextBlocks=api.rows("blocks?select=*&blocker=eq.$id&limit=5000").map{it.getString("blocked")}.toMutableSet()
+        val nextMessages=api.rows("messages?select=*&order=created_at.desc&limit=250").reversed().toMutableList()
+        me=current;people=nextPeople;likes=nextLikes;blocks=nextBlocks;messages=nextMessages
     }
-    private fun demoPeople()=mutableListOf(
-        obj("id" to "d1","name" to "Malika","age" to 26,"city" to "Nukus","gender" to "woman","seeking" to "man","bio" to "Kitob, sayohat va oila qadriyatlari.","interests" to "Kitob, Sayohat, Oila"),
-        obj("id" to "d2","name" to "Madina","age" to 28,"city" to "Toshkent","gender" to "woman","seeking" to "man","bio" to "Samimiy suhbat va jiddiy tanishuv.","interests" to "Tabiat, San’at"),
-        obj("id" to "d3","name" to "Aziza","age" to 24,"city" to "Samarqand","gender" to "woman","seeking" to "man","bio" to "Hurmat va ishonch.","interests" to "Sport"),
-        obj("id" to "d4","name" to "Jasur","age" to 29,"city" to "Nukus","gender" to "man","seeking" to "woman","bio" to "Oila, kasb va sayohat.","interests" to "Sport"),
-        obj("id" to "d5","name" to "Sardor","age" to 31,"city" to "Toshkent","gender" to "man","seeking" to "woman","bio" to "Jiddiy munosabat.","interests" to "Kitob")
-    )
-    private fun enterDemo(){
-        mode="demo";pref.edit().putString("mode",mode).apply();people=demoPeople()
-        val d=runCatching{JSONObject(pref.getString("demo","") ?: "")}.getOrDefault(JSONObject())
-        me=d.optJSONObject("me")?:obj("id" to "demo-me","name" to "Demo","age" to 27,"city" to "Nukus","gender" to "man","seeking" to "woman","bio" to "","interests" to "","photo" to "")
-        likes=d.optJSONArray("likes")?.objects()?.toMutableList()?:people.map{obj("sender" to it.getString("id"),"recipient" to "demo-me")}.toMutableList()
-        messages=d.optJSONArray("messages")?.objects()?.toMutableList()?:mutableListOf()
-        blocks=d.optJSONArray("blocks")?.let{(0 until it.length()).map{j->it.getString(j)}.toMutableSet()}?:mutableSetOf()
-        skipped.clear();saveDemo();showDiscover()
-    }
-    private fun saveDemo(){pref.edit().putString("demo",obj("me" to me,"likes" to JSONArray(likes),"messages" to JSONArray(messages),"blocks" to JSONArray(blocks.toList())).toString()).apply()}
     private fun id()=me?.optString("id") ?: ""
     private fun matchedIds():Set<String> = likes.filter{it.optString("sender")==id()}.map{it.optString("recipient")}.filter{p->p !in blocks&&likes.any{it.optString("sender")==p&&it.optString("recipient")==id()}}.toSet()
     private fun showDiscover(){
-        page("discover");add(body,title(t("find")));info(if(mode=="demo")t("demoLabel") else t("today"))
+        page("discover");add(body,title(t("find")));info(t("today"))
         val p=people.firstOrNull { p ->
             val pid=p.optString("id")
             pid !in blocks && pid !in skipped && likes.none{it.optString("sender")==id()&&it.optString("recipient")==pid}
@@ -204,7 +290,7 @@ class MainActivity : Activity() {
             && p.optInt("age") in minAge..maxAge && (region.isBlank()||p.optString("city").contains(region,true))
             && (query.isBlank()||listOf("name","bio","interests","city").any{p.optString(it).contains(query,true)})
         }
-        val tools=row();tools.addView(button(t("filter"),false){showFilter()},LinearLayout.LayoutParams(0,-2,1f));tools.addView(button(t("refresh"),false){skipped.clear();if(mode=="real")work({refreshData()},{showDiscover()}) else showDiscover()},LinearLayout.LayoutParams(0,-2,1f));add(body,tools,12)
+        val tools=row();tools.addView(button(t("filter"),false){showFilter()},LinearLayout.LayoutParams(0,-2,1f));tools.addView(button(t("refresh"),false){skipped.clear();work({refreshData()},{showDiscover()})},LinearLayout.LayoutParams(0,-2,1f));add(body,tools,12)
         if(p==null){gap(20);add(body,title(t("none"),25));info(t("noneText"));btn(t("reset"),false){query="";region="";minAge=18;maxAge=100;skipped.clear();showDiscover()};return}
         val pid=p.getString("id")
         val portrait=picture(p,green)
@@ -221,8 +307,7 @@ class MainActivity : Activity() {
     }
     private fun like(pid:String){
         val uid=id()
-        if(mode=="demo"){likes.add(obj("sender" to uid,"recipient" to pid));saveDemo();toast(t(if(pid in matchedIds())"matchNow" else "liked"));showDiscover()}
-        else work({api.mutate("likes","POST",obj("sender" to uid,"recipient" to pid));refreshData()},{toast(t(if(pid in matchedIds())"matchNow" else "liked"));showDiscover()})
+        work({api.mutate("likes","POST",obj("sender" to uid,"recipient" to pid),"resolution=ignore-duplicates");refreshData()},{toast(t(if(pid in matchedIds())"matchNow" else "liked"));showDiscover()})
     }
     private fun showFilter(){page("filter");add(body,title(t("filter")));val q=input(t("search"),query);val c=input(t("city"),region);val a=input(t("min"),minAge.toString(),InputType.TYPE_CLASS_NUMBER);val b=input(t("max"),maxAge.toString(),InputType.TYPE_CLASS_NUMBER);btn(t("apply")){
         val x=a.text.toString().toIntOrNull()?:18;val y=b.text.toString().toIntOrNull()?:100
@@ -233,7 +318,7 @@ class MainActivity : Activity() {
         val ps=people.filter{it.optString("id") in matchedIds()}
         if(ps.isEmpty()){gap(24);add(body,title(t(if(chat)"noMessages" else "emptyMatch"),24));info(t("matchText"))}
         ps.forEach{p->btn(p.optString("name")+", "+p.optInt("age")+"  ›",false){currentChat=p.optString("id");showConversation()}}
-        if(mode=="real")btn(t("refresh"),false){work({refreshData()},{showMatches(chat)})}
+        btn(t("refresh"),false){work({refreshData()},{showMatches(chat)})}
     }
     private fun showConversation(){
         val p=people.firstOrNull{it.optString("id")==currentChat}?:run{showMatches(true);return}
@@ -247,36 +332,49 @@ class MainActivity : Activity() {
         val msg=input(t("message"));btn(t("send")){
             val str=msg.text.toString().trim().take(1000);if(str.isEmpty())return@btn
             val uid=id();val dest=currentChat
-            if(mode=="demo"){messages.add(obj("sender" to uid,"recipient" to dest,"body" to str));messages.add(obj("sender" to dest,"recipient" to uid,"body" to t("demoReply")));saveDemo();showConversation()}
-            else work({api.mutate("messages","POST",obj("sender" to uid,"recipient" to dest,"body" to str));refreshData()},{showConversation()})
-        };if(mode=="real")btn(t("refresh"),false){work({refreshData()},{showConversation()})}
+            work({api.mutate("messages","POST",obj("sender" to uid,"recipient" to dest,"body" to str));refreshData()},{showConversation()})
+        };btn(t("refresh"),false){work({refreshData()},{showConversation()})}
         btn(t("report"),false){report(currentChat)};btn(t("block"),false){block(currentChat)}
     }
     private fun report(pid:String){
         val edit=EditText(this).apply{hint=t("reason");minLines=2}
         AlertDialog.Builder(this).setTitle(t("report")).setView(edit).setNegativeButton(t("back"),null).setPositiveButton(t("send")){_,_->
             val reason=edit.text.toString().trim().take(500);if(reason.length<3){toast(t("invalid"));return@setPositiveButton}
-            if(mode=="demo"){val saved=runCatching{JSONArray(pref.getString("reports","[]"))}.getOrDefault(JSONArray());saved.put(obj("reported" to pid,"reason" to reason));pref.edit().putString("reports",saved.toString()).apply();toast(t("reportDemo"))}
-            else{val uid=id();work({api.mutate("reports","POST",obj("reporter" to uid,"reported" to pid,"reason" to reason))},{toast(t("reported"))})}
+            val uid=id();work({api.mutate("reports","POST",obj("reporter" to uid,"reported" to pid,"reason" to reason))},{toast(t("reported"))})
         }.show()
     }
     private fun block(pid:String){AlertDialog.Builder(this).setTitle(t("block")+"?").setNegativeButton(t("back"),null).setPositiveButton(t("block")){_,_->
-        val uid=id();if(mode=="demo"){blocks.add(pid);saveDemo();showDiscover()}else work({api.mutate("blocks","POST",obj("blocker" to uid,"blocked" to pid));refreshData()},{showDiscover()})
+        val uid=id();work({api.mutate("blocks","POST",obj("blocker" to uid,"blocked" to pid),"resolution=ignore-duplicates");refreshData()},{showDiscover()})
     }.show()}
     private fun showProfile(){
         page("profile");add(body,title(t("profile")));me?.let{p->add(body,picture(p,green),14,-1,dp(120));add(body,title(p.optString("name")+", "+p.optInt("age"),24),14);info(p.optString("city"))}
-        btn(t("edit")){pendingPhoto="";showEdit()};btn(t("language"),false){chooseLanguage()};btn(t("notifications"),false){showNotifications()};btn(t("blockedList"),false){showBlocked()};btn("Yangilanishni tekshirish",false){updater.check(true)}
+        btn(t("edit")){pendingPhoto="";showEdit()};btn(t("language"),false){chooseLanguage()};btn(t("notifications"),false){openPage("notifications")};btn(t("blockedList"),false){work({refreshData()},{showBlocked()})};btn("Yangilanishni tekshirish",false){updater.check(true)}
         info("Nikohapp "+updater.installedName())
         btn(t("delete"),false){AlertDialog.Builder(this).setTitle(t("deleteConfirm")).setNegativeButton(t("back"),null).setPositiveButton(t("delete")){_,_->
-            if(mode=="demo"){pref.edit().remove("demo").apply();signOutLocal();showHome()}
-            else{val uid=id();work({api.mutate("profiles?id=eq.$uid","DELETE");runCatching{api.request("/auth/v1/logout","POST")};},{signOutLocal();showHome()})}
+            val uid=id();work({api.mutate("profiles?id=eq.$uid","DELETE");runCatching{api.request("/auth/v1/logout","POST")}},{signOutLocal();showHome()})
         }.show()}
-        btn(t("logout"),false){if(mode=="real")work({runCatching{api.request("/auth/v1/logout","POST")}}, {signOutLocal();showHome()}) else{signOutLocal();showHome()}}
+        btn(t("logout"),false){work({runCatching{api.request("/auth/v1/logout","POST")}}, {signOutLocal();showHome()})}
     }
-    private fun showNotifications(){page("notifications");add(body,title(t("notifications")));info(t("newLikes")+": "+likes.count{it.optString("recipient")==id()&&it.optString("sender") !in blocks});info(t("mutual")+": "+matchedIds().size)}
-    private fun showBlocked(){page("blocked");add(body,title(t("blockedList")));blocks.toList().forEach{pid->btn((people.firstOrNull{it.optString("id")==pid}?.optString("name")?:pid.take(8))+" · "+t("unblock"),false){
-        val uid=id();if(mode=="demo"){blocks.remove(pid);saveDemo();showBlocked()}else work({api.mutate("blocks?blocker=eq.$uid&blocked=eq.$pid","DELETE");refreshData()},{showBlocked()})
-    }}}
+    private fun showNotifications(){
+        page("notifications");add(body,title(t("notifications")))
+        val incoming=likes.filter{it.optString("recipient")==id()&&it.optString("sender") !in blocks}
+        info(t("newLikes")+": "+incoming.size);info(t("mutual")+": "+matchedIds().size)
+        incoming.forEach{l->people.firstOrNull{it.optString("id")==l.optString("sender")}?.let{p->
+            val pid=p.optString("id");btn(p.optString("name")+", "+p.optInt("age")+" · "+t(if(pid in matchedIds())"write" else "like"),false){
+                if(pid in matchedIds()){currentChat=pid;showConversation()}else like(pid)
+            }
+        }}
+        btn(t("refresh"),false){work({refreshData()},{showNotifications()})}
+    }
+    private fun showBlocked(){
+        page("blocked");add(body,title(t("blockedList")))
+        if(blocks.isEmpty())info(t("noBlocked"))
+        blocks.toList().forEach{pid->btn(t("blockedUser")+" "+pid.take(8)+" · "+t("unblock"),false){
+            val uid=id();work({api.mutate("blocks?blocker=eq.$uid&blocked=eq.$pid","DELETE");refreshData()},{showBlocked()})
+        }}
+        btn(t("refresh"),false){work({refreshData()},{showBlocked()})}
+    }
+
     private fun gender(label:String,value:String):Spinner{
         add(body,text(label,13,muted,true),12);return Spinner(this).apply{adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf(t("man"),t("woman")));setSelection(if(value=="woman")1 else 0);add(body,this,4,-1,dp(50))}
     }
@@ -290,12 +388,12 @@ class MainActivity : Activity() {
         btn(t("save")){
             val n=name.text.toString().trim();val a=age.text.toString().toIntOrNull()?:0;val c=city.text.toString().trim()
             if(n.length !in 2..45||a !in 18..100||c.length !in 2..60||!agree.isChecked){toast(t("invalid"));return@btn}
-            val uid=if(mode=="demo")id() else api.session?.optJSONObject("user")?.optString("id").orEmpty()
+            val uid=api.session?.optJSONObject("user")?.optString("id").orEmpty();if(uid.isBlank()){showAuth(false);return@btn}
             val data=obj("id" to uid,"name" to n,"age" to a,"city" to c,"gender" to if(gen.selectedItemPosition==0)"man" else "woman","seeking" to if(seek.selectedItemPosition==0)"man" else "woman","bio" to bio.text.toString().trim().take(600),"interests" to interests.text.toString().trim().take(150),"photo" to pendingPhoto.ifBlank{p.optString("photo")})
-            if(mode=="demo"){me=data;saveDemo();pendingPhoto="";showDiscover()}else work({api.mutate("profiles","POST",data,"resolution=merge-duplicates");refreshData()},{pendingPhoto="";toast(t("saved"));showDiscover()})
+            work({api.mutate("profiles","POST",data,"resolution=merge-duplicates");refreshData()},{pendingPhoto="";toast(t("saved"));showDiscover()})
         };if(me==null)btn(t("logout"),false){signOutLocal();showHome()}
     }
-    private fun signOutLocal(){mode="";me=null;api.session=null;pref.edit().remove("session").remove("mode").apply();people.clear();likes.clear();blocks.clear();messages.clear();skipped.clear()}
+    private fun signOutLocal(){me=null;api.session=null;secure.clear();pendingPhoto="";currentChat="";people.clear();likes.clear();blocks.clear();messages.clear();skipped.clear()}
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data);if(requestCode==101&&resultCode==RESULT_OK){
             val uri=data?.data?:return
@@ -310,12 +408,13 @@ class MainActivity : Activity() {
         }else if(requestCode==AppUpdater.PERMISSION_REQUEST)updater.resumeInstall()
         else if(requestCode==AppUpdater.INSTALL_REQUEST)updater.installResult(resultCode)
     }
-    private fun render(){when(screen){"home"->showHome();"login"->showAuth(false);"signup"->showAuth(true);"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"conversation"->showConversation();"profile"->showProfile();"edit"->showEdit();"filter"->showFilter();"blocked"->showBlocked();"notifications"->showNotifications();else->showHome()}}
+    private fun render(){when(screen){"home"->showHome();"login"->showAuth(false);"signup"->showAuth(true);"recovery"->showRecovery();"emailRecovery"->showEmailRecovery();"emailSignup"->showEmailSignup();"emailNewPassword"->showEmailNewPassword();"recoveryCode"->{};"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"conversation"->showConversation();"profile"->showProfile();"edit"->showEdit();"filter"->showFilter();"blocked"->showBlocked();"notifications"->showNotifications();else->showHome()}}
     private fun work(task:()->Unit,success:()->Unit,error:((Throwable)->Unit)?=null,showProgress:Boolean=true){
         if(busy||destroyed)return;busy=true
         val progress=if(showProgress)ProgressDialog.show(this,null,"Yuklanmoqda…",true,false) else null
         exec.execute{val result=runCatching{task()};runOnUiThread{busy=false;runCatching{progress?.dismiss()};if(!destroyed){result.fold({success()},{ex->if(error!=null)error(ex) else toast(ex.message?:t("offline"))})}}}
     }
-    override fun onBackPressed(){when(screen){"home"->super.onBackPressed();"login","signup"->showHome();"conversation"->showMatches(true);"edit","blocked","notifications"->if(me!=null)showProfile() else showHome();else->if(me!=null)showDiscover() else showHome()}}
+    override fun onBackPressed(){when(screen){"home"->super.onBackPressed();"login","signup","recovery","emailSignup","emailRecovery","emailNewPassword"->showHome();"recoveryCode"->toast(t("codeWarning"));"conversation"->showMatches(true);"edit","blocked","notifications"->if(me!=null)showProfile() else showHome();else->if(me!=null)showDiscover() else showHome()}}
     override fun onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);exec.shutdownNow();if(::updater.isInitialized)updater.close();super.onDestroy()}
 }
+

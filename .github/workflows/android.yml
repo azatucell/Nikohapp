@@ -31,6 +31,9 @@ jobs:
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0"
           log-accepted-android-sdk-licenses: "false"
+      - name: Live account and server integration check (opt-in)
+        if: contains(github.event.head_commit.message, '[live-account-check]')
+        run: python3 tests/account-live.py
       - name: Build unsigned release
         run: |
           export NIKOH_VERSION_CODE=$((1000+GITHUB_RUN_NUMBER))
@@ -180,4 +183,5 @@ jobs:
           set -euo pipefail
           name="1.1.$GITHUB_RUN_NUMBER"
           gh release create "v$name" "distribution/Nikohapp_$name.apk" distribution/update.json --repo "$GH_REPO" --target "$GITHUB_SHA" --latest --title "Nikohapp $name" --notes "Verified APK signing, clean installs and upgrades on Android 6 and Android 9 emulators."
+
 

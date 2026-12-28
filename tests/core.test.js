@@ -1,4 +1,4 @@
-const {test}=require('node:test'),assert=require('node:assert/strict'),c=require('../app/src/main/assets/core.js');
+const {test}=require('node:test'),assert=require('node:assert/strict'),c=require('./core.js');
 const me={id:'a',gender:'man',seeking:'woman'};
 test('mutual likes only',()=>assert.deepEqual(c.matches([{sender:'a',recipient:'b'},{sender:'b',recipient:'a'},{sender:'a',recipient:'c'}],'a'),['b']));
 test('filter respects blocks, age, preferences',()=>assert.deepEqual(c.filter([{id:'b',gender:'woman',seeking:'man',age:25,city:'Nukus'},{id:'c',gender:'woman',seeking:'man',age:24,city:'Nukus'}],me,[],['c'],'',18,40,'nuk'),[{id:'b',gender:'woman',seeking:'man',age:25,city:'Nukus'}]));
