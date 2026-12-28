@@ -1,10 +1,18 @@
-name: Android demo APK
+name: Android signed release
 on:
   push:
     branches: [main]
+    paths:
+      - 'app/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/android.yml'
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: nikoh-release
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,16 +29,66 @@ jobs:
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0"
           log-accepted-android-sdk-licenses: "false"
+      - name: Prepare permanent signing and version
+        env:
+          NIKOH_SIGNING_BUNDLE: ${{ secrets.NIKOH_SIGNING_BUNDLE }}
+        run: |
+          python3 - <<'PY'
+          import os,json,base64,pathlib
+          env=pathlib.Path(os.environ['GITHUB_ENV'])
+          run=int(os.environ['GITHUB_RUN_NUMBER'])
+          with env.open('a') as f:
+              f.write(f'NIKOH_VERSION_CODE={1000+run}\nNIKOH_VERSION_NAME=1.1.{run}\n')
+          raw=os.environ.get('NIKOH_SIGNING_BUNDLE','')
+          if not raw:
+              with env.open('a') as f:f.write('NIKOH_SIGNED=false\n')
+              print('::warning::Signing secret missing; compilation test only, no release will be published.')
+          else:
+              s=json.loads(raw)
+              path=pathlib.Path(os.environ['RUNNER_TEMP'])/'nikohapp.p12'
+              path.write_bytes(base64.b64decode(s['keystore'],validate=True));path.chmod(0o600)
+              password=s['password']
+              print('::add-mask::'+password)
+              with env.open('a') as f:f.write(f'NIKOH_SIGNED=true\nNIKOH_KEYSTORE_PATH={path}\nNIKOH_KEYSTORE_PASSWORD={password}\n')
+          PY
       - run: node --test tests/*.test.js
-      - run: gradle --no-daemon :app:assembleDebug
-      - run: cp app/build/outputs/apk/debug/app-debug.apk Nikohapp_demo_1.0.0.apk
+      - name: Compile native Android app
+        run: |
+          if [ "$NIKOH_SIGNED" = true ]; then
+            gradle --no-daemon :app:assembleRelease
+          else
+            gradle --no-daemon :app:assembleDebug
+          fi
+      - name: Verify permanent signature and create update manifest
+        if: env.NIKOH_SIGNED == 'true'
+        run: |
+          mkdir -p distribution
+          cp app/build/outputs/apk/release/app-release.apk "distribution/Nikohapp_$NIKOH_VERSION_NAME.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "distribution/Nikohapp_$NIKOH_VERSION_NAME.apk" | tee "$RUNNER_TEMP/signature.txt"
+          grep -F "Signer #1 certificate SHA-256 digest: 95016c917058006e87415025f28d53602d2bd3b0a221831efc3d301cbf68663f" "$RUNNER_TEMP/signature.txt"
+          python3 - <<'PY'
+          import json,hashlib,os,pathlib
+          n=os.environ['NIKOH_VERSION_NAME'];p=pathlib.Path('distribution')/f'Nikohapp_{n}.apk'
+          m={'packageName':'uz.nikohapp','versionCode':int(os.environ['NIKOH_VERSION_CODE']),'versionName':n,'file':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
+          (p.parent/'update.json').write_text(json.dumps(m))
+          PY
       - uses: actions/upload-artifact@v4
+        if: env.NIKOH_SIGNED == 'true'
         with:
-          name: Nikohapp-demo-1.0.0
-          path: Nikohapp_demo_1.0.0.apk
-      - name: Publish successful demo build
+          name: Nikohapp-signed
+          path: distribution/*
+      - name: Publish signed update
+        if: env.NIKOH_SIGNED == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="demo-1.0.0-${GITHUB_RUN_ID}"
-          gh release create "$tag" Nikohapp_demo_1.0.0.apk --target "$GITHUB_SHA" --prerelease --title "Nikohapp Demo 1.0.0" --notes "Test APK (debug signed). Not a production release."
+          tag="v$NIKOH_VERSION_NAME"
+          gh release create "$tag" distribution/* --target "$GITHUB_SHA" --latest --title "Nikohapp $NIKOH_VERSION_NAME" --notes "Native Android UI, verified permanent signature, in-app updates."
+      - uses: actions/upload-artifact@v4
+        if: env.NIKOH_SIGNED != 'true'
+        with:
+          name: native-compilation-test-not-for-updates
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Remove signing file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nikohapp.p12"
