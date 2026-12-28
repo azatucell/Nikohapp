@@ -81,7 +81,9 @@ jobs:
               url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote('nikohapp-release-signing',safe='')
               token=json.loads(request(url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}))['value']
               print('::add-mask::'+token)
-              raw=request(endpoint,'POST',{'Authorization':'Bearer '+token,'Content-Type':'application/json'},b'{}').decode()
+              claims=json.loads(base64.urlsafe_b64decode(token.split('.')[1]+'==='))
+              print('OIDC workflow:', {k:claims.get(k) for k in ('repository','repository_id','repository_owner_id','ref','workflow_ref','event_name','runner_environment','aud')})
+              raw=request(endpoint,'POST',{'X-Nikoh-Github-Token':token,'Content-Type':'application/json'},b'{}').decode()
           s=json.loads(raw)
           print('::add-mask::'+s['password'])
           print('::add-mask::'+s['keystore'])

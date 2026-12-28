@@ -25,9 +25,12 @@ async function authorize(token:string) {
 }
 Deno.serve(async(req:Request)=>{
   if(req.method!=="POST")return reply(405,"Method not allowed");
-  const auth=req.headers.get("authorization")||"";
-  if(!auth.startsWith("Bearer "))return reply(401,"Unauthorized");
-  try{await authorize(auth.slice(7))}catch{return reply(401,"Unauthorized")}
+  const token=req.headers.get("x-nikoh-github-token")||"";
+  if(!token)return reply(401,"Unauthorized");
+  try{await authorize(token)}catch(err){
+    console.warn("OIDC rejected:",err instanceof Error?err.message.slice(0,100):"verification failed");
+    return reply(401,"Unauthorized");
+  }
   try{
     const base=Deno.env.get("SUPABASE_URL")!,service=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
     if(!base||!service)return reply(503,"Signing service unavailable");
