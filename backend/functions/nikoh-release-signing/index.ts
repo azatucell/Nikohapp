@@ -21,7 +21,12 @@ async function authorize(token:string) {
   if(!await crypto.subtle.verify("RSASSA-PKCS1-v1_5",publicKey,decode64(parts[2]),new TextEncoder().encode(parts[0]+"."+parts[1])))throw Error("Invalid signature");
   const c=decode(parts[1]),now=Math.floor(Date.now()/1000);
   if(c.iss!==issuer||c.aud!==audience||typeof c.exp!=="number"||c.exp<=now||c.exp>now+600||typeof c.nbf!=="number"||c.nbf>now+30||typeof c.iat!=="number"||c.iat>now+30||c.iat<now-600)throw Error("Invalid timing");
-  if(c.repository!=="azatucell/Nikohapp"||String(c.repository_id)!=="1515101567"||String(c.repository_owner_id)!=="360798080"||c.ref!=="refs/heads/main"||c.sub!=="repo:azatucell/Nikohapp:ref:refs/heads/main"||c.workflow_ref!=="azatucell/Nikohapp/.github/workflows/android.yml@refs/heads/main"||!["push","workflow_dispatch"].includes(c.event_name)||c.runner_environment!=="github-hosted")throw Error("Wrong workflow");
+  const expected:Record<string,string>={repository:"azatucell/Nikohapp",repository_id:"1515101567",repository_owner_id:"360798080",ref:"refs/heads/main",workflow_ref:"azatucell/Nikohapp/.github/workflows/android.yml@refs/heads/main",runner_environment:"github-hosted"};
+  for(const [claim,value] of Object.entries(expected))if(String(c[claim])!==value)throw Error("Wrong workflow claim: "+claim);
+  if(typeof c.sub!=="string"||!c.sub.length)throw Error("Missing subject");
+  if(!["push","workflow_dispatch"].includes(c.event_name))throw Error("Wrong workflow event");
+  // Subject formats can be customized; the signed immutable repository/owner IDs,
+  // main ref, exact workflow path and event above independently enforce trust.
 }
 Deno.serve(async(req:Request)=>{
   if(req.method!=="POST")return reply(405,"Method not allowed");
