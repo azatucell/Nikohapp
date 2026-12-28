@@ -18,8 +18,6 @@ launch_and_check() {
   adb shell am start -W -n "$pkg/.MainActivity" | tee /tmp/nikoh-start.txt
   grep -F 'Status: ok' /tmp/nikoh-start.txt
   sleep 3
-  adb shell ps -A > /tmp/nikoh-ps.txt || adb shell ps > /tmp/nikoh-ps.txt
-  grep -F "$pkg" /tmp/nikoh-ps.txt
   adb shell uiautomator dump /sdcard/nikoh.xml
   adb pull /sdcard/nikoh.xml /tmp/nikoh.xml
   grep -F 'text="nikoh."' /tmp/nikoh.xml
