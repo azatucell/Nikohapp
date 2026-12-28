@@ -19,7 +19,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 internal class AppUpdater(private val activity:Activity) {
-    companion object { const val PERMISSION_REQUEST=402 }
+    companion object { const val PERMISSION_REQUEST=402; const val INSTALL_REQUEST=403 }
     private val executor=Executors.newSingleThreadExecutor()
     private val pm=activity.packageManager
     private val pkg=activity.packageName
@@ -110,8 +110,13 @@ internal class AppUpdater(private val activity:Activity) {
         }
     }
     private fun install(){
-        val file=pending?:return
-        if(!file.exists()){pending=null;toast("APK topilmadi.");return}
+        val file=pending?:File(activity.cacheDir,"updates/nikoh-update.apk")
+        if(!file.isFile){pending=null;toast("APK topilmadi. Qayta yuklang.");return}
+        val candidate=runCatching{pm.getPackageArchiveInfo(file.absolutePath,flags())}.getOrNull()
+        if(candidate==null||candidate.packageName!=pkg||version(candidate)<=version(installed())||signer(candidate).isEmpty()||signer(candidate)!=signer(installed())){
+            pending=null;file.delete();toast("APK mos emas. Yangilanishni qayta yuklang.");return
+        }
+        pending=file
         if(Build.VERSION.SDK_INT>=26&&!pm.canRequestPackageInstalls()){
             AlertDialog.Builder(activity).setTitle("O‘rnatish ruxsati")
                 .setMessage("Yangilanishni o‘rnatish uchun Nikohapp manbasiga ruxsat bering. So‘ng ilovaga qayting.")
@@ -119,10 +124,24 @@ internal class AppUpdater(private val activity:Activity) {
                     runCatching{activity.startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$pkg")),PERMISSION_REQUEST)}.onFailure{toast("Ruxsat sozlamasini ochib bo‘lmadi.")}
                 }.show();return
         }
-        val uri=FileProvider.getUriForFile(activity,"$pkg.updates",file)
-        val intent=Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        runCatching{activity.startActivity(intent)}.onFailure{toast("APK o‘rnatuvchisini ochib bo‘lmadi.")}
+        runCatching {
+            val uri=FileProvider.getUriForFile(activity,"$pkg.updates",file)
+            val intent=Intent(Intent.ACTION_INSTALL_PACKAGE).setData(uri)
+                .putExtra(Intent.EXTRA_RETURN_RESULT,true)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            intent.clipData=android.content.ClipData.newRawUri("Nikohapp APK",uri)
+            activity.startActivityForResult(intent,INSTALL_REQUEST)
+        }.onFailure{
+            runCatching {
+                val uri=FileProvider.getUriForFile(activity,"$pkg.updates",file)
+                activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            }.onFailure{toast("APK o‘rnatuvchisini ochib bo‘lmadi.")}
+        }
     }
     fun resumeInstall(){if(Build.VERSION.SDK_INT<26||pm.canRequestPackageInstalls())install() else toast("O‘rnatish ruxsati berilmadi.")}
+    fun installResult(resultCode:Int){
+        if(resultCode==Activity.RESULT_OK){pending?.delete();pending=null;toast("Yangilanish o‘rnatildi.")}
+        else if(resultCode!=Activity.RESULT_CANCELED)toast("Android APK’ni o‘rnatmadi. Xotira va o‘rnatish ruxsatini tekshiring.")
+    }
     fun close(){closed=true;executor.shutdownNow()}
 }

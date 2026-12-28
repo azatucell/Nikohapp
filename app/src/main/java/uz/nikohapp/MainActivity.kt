@@ -308,6 +308,7 @@ class MainActivity : Activity() {
                 if(result.length>=250000)throw IllegalStateException(t("photoError"));pendingPhoto=result
             },{photoLabel?.text="✓ "+t("photo")})
         }else if(requestCode==AppUpdater.PERMISSION_REQUEST)updater.resumeInstall()
+        else if(requestCode==AppUpdater.INSTALL_REQUEST)updater.installResult(resultCode)
     }
     private fun render(){when(screen){"home"->showHome();"login"->showAuth(false);"signup"->showAuth(true);"discover"->showDiscover();"matches"->showMatches(false);"chat"->showMatches(true);"conversation"->showConversation();"profile"->showProfile();"edit"->showEdit();"filter"->showFilter();"blocked"->showBlocked();"notifications"->showNotifications();else->showHome()}}
     private fun work(task:()->Unit,success:()->Unit,error:((Throwable)->Unit)?=null,showProgress:Boolean=true){
